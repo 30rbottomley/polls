@@ -1,8 +1,9 @@
-/* Spartan Polls: shared storage, theme and helpers */
+/* Spartan Polls: shared storage (Supabase or local), theme and helpers */
 (function () {
   const C = window.POLLS_CONFIG || {};
-  const fbBase = (C.firebaseDatabaseUrl || "").replace(/\/$/, "");
-  const useFB = C.backend === "firebase" && !!fbBase;
+  const SB = (C.supabaseUrl || "").replace(/\/$/, "");
+  const KEY = C.supabaseAnonKey || "";
+  const useSB = C.backend === "supabase" && !!SB && !!KEY;
 
   const PRESETS = {
     "Spartan Green": {
@@ -72,6 +73,14 @@
     document.querySelectorAll("[data-school]").forEach(el => el.textContent = t.schoolName);
   }
 
+  // Supabase REST headers
+  const sbHeaders = (extra = {}) => ({
+    apikey: KEY,
+    Authorization: "Bearer " + KEY,
+    "Content-Type": "application/json",
+    ...extra
+  });
+
   // ----- Local backend (same browser, across tabs/windows) -----
   const bc = ("BroadcastChannel" in window) ? new BroadcastChannel("polls-sync") : null;
   const subs = [];
@@ -87,20 +96,72 @@
     notifyLocal(k);
   }
 
+  // ----- Supabase helpers -----
+  // Live updates via Realtime websocket, with a light poll as a safety net.
+  let rtSocket = null;
+  const rtListeners = new Set();
+  function startRealtime() {
+    if (rtSocket || !useSB) return;
+    const wsUrl = SB.replace(/^http/, "ws") + "/realtime/v1/websocket?apikey=" + KEY + "&vsn=1.0.0";
+    rtSocket = new WebSocket(wsUrl);
+    let ref = 0;
+    rtSocket.onopen = () => {
+      ["app_state", "votes"].forEach(t => rtSocket.send(JSON.stringify({
+        topic: "realtime:public:" + t, event: "phx_join",
+        payload: { config: { postgres_changes: [{ event: "*", schema: "public", table: t }] } },
+        ref: String(++ref)
+      })));
+    };
+    rtSocket.onmessage = e => {
+      try {
+        const m = JSON.parse(e.data);
+        if (m.event === "postgres_changes" || m.event === "INSERT" || m.event === "UPDATE") {
+          rtListeners.forEach(fn => fn());
+        }
+      } catch {}
+    };
+    rtSocket.onclose = () => { rtSocket = null; setTimeout(startRealtime, 3000); };
+  }
+
+  async function sbGetState() {
+    const r = await fetch(`${SB}/rest/v1/app_state?id=eq.1&select=data`, {
+      headers: sbHeaders(), cache: "no-store"
+    });
+    const rows = await r.json();
+    return rows[0] ? rows[0].data : null;
+  }
+
+  async function sbGetVotes(pid) {
+    const r = await fetch(`${SB}/rest/v1/votes?poll_id=eq.${encodeURIComponent(pid)}&select=voter_id,option_id`, {
+      headers: sbHeaders(), cache: "no-store"
+    });
+    const rows = await r.json();
+    const map = {};
+    rows.forEach(x => map[x.voter_id] = x.option_id);
+    return map;
+  }
+
   // ----- Generic API -----
-  // Watch a path ("state" or "votes/<pollId>"). Calls cb with the current value now and on change.
+  // Watch "state" or "votes/<pollId>". Calls cb now and on every change.
   function watch(path, cb, ms = 1500) {
-    if (useFB) {
-      let last = null;
-      const tick = async () => {
+    if (useSB) {
+      let last = null, stopped = false;
+      const load = async () => {
+        if (stopped) return;
         try {
-          const txt = await (await fetch(`${fbBase}/${path}.json`, { cache: "no-store" })).text();
-          if (txt !== last) { last = txt; cb(JSON.parse(txt)); }
-        } catch (e) { /* offline: try again next tick */ }
+          const val = path === "state"
+            ? await sbGetState()
+            : await sbGetVotes(path.split("/")[1]);
+          const txt = JSON.stringify(val);
+          if (txt !== last) { last = txt; cb(val); }
+        } catch (e) { /* offline: retry on next tick */ }
       };
-      tick();
-      const timer = setInterval(tick, ms);
-      return () => clearInterval(timer);
+      const listener = () => load();
+      rtListeners.add(listener);
+      startRealtime();
+      load();
+      const timer = setInterval(load, Math.max(ms, 3000)); // safety net
+      return () => { stopped = true; rtListeners.delete(listener); clearInterval(timer); };
     }
     const s = { key: path, fire: () => cb(lsGet(path)) };
     subs.push(s);
@@ -109,10 +170,12 @@
   }
 
   async function set(path, value) {
-    if (useFB) {
+    if (useSB) {
       try {
-        const r = await fetch(`${fbBase}/${path}.json`, {
-          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value)
+        const r = await fetch(`${SB}/rest/v1/app_state?id=eq.1`, {
+          method: "PATCH",
+          headers: sbHeaders({ Prefer: "return=minimal" }),
+          body: JSON.stringify({ data: value, updated_at: new Date().toISOString() })
         });
         return r.ok;
       } catch { return false; }
@@ -123,13 +186,16 @@
 
   // Returns "ok" | "dupe" | "error"
   async function castVote(pid, voter, optId) {
-    if (useFB) {
+    if (useSB) {
       try {
-        const r = await fetch(`${fbBase}/votes/${pid}/${voter}.json`, {
-          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(optId)
+        const r = await fetch(`${SB}/rest/v1/votes`, {
+          method: "POST",
+          headers: sbHeaders({ Prefer: "return=minimal" }),
+          body: JSON.stringify({ poll_id: pid, voter_id: voter, option_id: optId })
         });
         if (r.ok) return "ok";
-        if (r.status === 403 || r.status === 401) return "dupe";
+        // 409 = primary key conflict: this device already voted on this poll
+        if (r.status === 409) return "dupe";
         return "error";
       } catch { return "error"; }
     }
