@@ -118,7 +118,7 @@ const COLOR_KEYS = [
   ["background", "Page background"], ["card", "Answer card"],
   ["text", "Card text"], ["title", "Titles on dark"]
 ];
-let S = null, watchedPid = null, stopVotes = null;
+let S = null, watchedPid = null, stopVotes = null, started = false;
 
 // ---------- PIN gate ----------
 function tryPin() {
@@ -135,6 +135,8 @@ if (sessionStorage.getItem("polls-host") === "ok") start();
 
 // ---------- startup ----------
 function start() {
+  if (started) return;
+  started = true;
   $("gate").hidden = true;
   $("main").hidden = false;
   buildInputs();
@@ -160,7 +162,7 @@ function buildInputs() {
     `<label>Bar ${i + 1}<br><input type="color" id="b-${i}"></label>`).join("");
   $("font").innerHTML = P.FONTS.map(f => `<option value="${P.esc(f.value)}">${P.esc(f.label)}</option>`).join("");
   $("preset").innerHTML = Object.keys(P.PRESETS).map(n => `<option>${P.esc(n)}</option>`).join("");
-  $("themeForm").addEventListener("input", () => P.applyTheme(readTheme()));
+  $("themeForm").addEventListener("input", () => { if (S) P.applyTheme(readTheme()); });
 }
 
 function fillLinks() {
@@ -248,7 +250,7 @@ async function launch() {
 // ---------- live control ----------
 async function save() {
   const ok = await P.set("state", S);
-  if (!ok) alert("Couldn't save. Check your connection.");
+  if (!ok) alert("Couldn't save.\n\n" + (P.getLastError() || "No details available."));
   renderStatus();
   watchVotes();
 }
@@ -256,7 +258,7 @@ async function save() {
 function renderStatus() {
   const p = S ? S.poll : null;
   $("status").innerHTML = p
-    ? `Live: <b>${P.esc(p.question)}</b> — voting ${p.status}`
+    ? `Live: <b>${P.esc(p.question)}</b> — voting ${P.esc(p.status)}`
     : "<b>No live poll.</b>";
   $("closeBtn").textContent = (p && p.status === "open") ? "Close voting" : "Reopen voting";
   $("closeBtn").disabled = !p;
@@ -277,7 +279,7 @@ function watchVotes() {
 }
 
 function renderTally(map) {
-  const p = S.poll;
+  const p = S && S.poll;
   if (!p) return;
   const counts = P.tally(map, p.options);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
@@ -299,24 +301,25 @@ function wireButtons() {
   };
   $("launch").onclick = launch;
   $("closeBtn").onclick = () => {
-    if (!S.poll) return;
+    if (!S || !S.poll) return;
     S.poll.status = S.poll.status === "open" ? "closed" : "open";
     save();
   };
   $("revealBtn").onclick = () => {
-    if (!S.poll) return;
+    if (!S || !S.poll) return;
     S.poll.reveal = !S.poll.reveal;
     save();
   };
-  $("showBtn").onclick = () => { S.showResults = !S.showResults; save(); };
+  $("showBtn").onclick = () => { if (!S) return; S.showResults = !S.showResults; save(); };
   $("clearBtn").onclick = () => {
-    if (confirm("Clear the current poll from all screens?")) { S.poll = null; save(); }
+    if (S && confirm("Clear the current poll from all screens?")) { S.poll = null; save(); }
   };
   $("applyPreset").onclick = () => {
     setColors(P.PRESETS[$("preset").value]);
     P.applyTheme(readTheme());
   };
   $("saveTheme").onclick = async () => {
+    if (!S) return;
     S.theme = readTheme();
     P.applyTheme(S.theme);
     await save();
