@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Results · Spartan Poll</title>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+<main id="app" class="stage"></main>
+
+<script src="../assets/config.js"></script>
+<script src="../assets/core.js"></script>
+<script>
+/*
+  URL options:
+    ?bg=transparent   transparent background (use in vMix Web Browser input, with transparency)
+    ?bg=green         chroma-key green background
+    ?bg=theme         (default) uses the theme background
+    ?chart=bar|donut  overrides the theme's chart style
+    ?notitle          hides the question
+*/
+const P = window.Polls, q = new URLSearchParams(location.search);
+const bg = q.get("bg") || "theme";
+document.body.classList.toggle("transparent", bg === "transparent");
+document.body.classList.toggle("green-screen", bg === "green");
+
+const app = document.getElementById("app");
+let S = P.mergeState(null), votes = {}, watchedPid = null, stopVotes = null;
+
+P.watch("state", s => {
+  S = P.mergeState(s);
+  P.applyTheme(S.theme);
+  const pid = S.poll ? S.poll.id : null;
+  if (pid !== watchedPid) {
+    watchedPid = pid;
+    if (stopVotes) stopVotes();
+    stopVotes = null;
+    votes = {};
+    if (pid) stopVotes = P.watch("votes/" + pid, m => { votes = m || {}; render(); }, 1000);
+  }
+  render();
+}, 1000);
+
+function render() {
+  const T = S.theme, poll = S.poll;
+  if (!poll) {
+    app.innerHTML = bg === "transparent" ? "" : `<h1 class="res-q">Waiting for the next question…</h1>`;
+    return;
+  }
+  const title = q.has("notitle") ? "" : `<h1 class="res-q">${P.esc(poll.question)}</h1>`;
+  if (!S.showResults) {
+    const note = bg === "transparent" ? "" : `<p class="res-note">Results coming up…</p>`;
+    app.innerHTML = title + note;
+    return;
+  }
+
+  const counts = P.tally(votes, poll.options);
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const chart = q.get("chart") || T.chart;
+  const colors = T.colors.bars;
+
+  const rows = poll.options.map((o, i) => {
+    const n = counts[o.id];
+    const pct = total ? Math.round(n / total * 100) : 0;
+    const parts = [];
+    if (T.showCounts) parts.push(n);
+    if (T.showPercent) parts.push(pct + "%");
+    return { o, c: colors[i % colors.length], n, pct, right: poll.reveal && poll.correct === o.id, val: parts.join(" · ") };
+  });
+
+  let body;
+  if (chart === "donut") {
+    let acc = 0;
+    const stops = rows.map(r => {
+      const start = acc;
+      acc += total ? r.n / total * 100 : 0;
+      return `${r.c} ${start}% ${acc}%`;
+    });
+    const grad = total ? `conic-gradient(${stops.join(",")})` : "conic-gradient(#666 0 100%)";
+    body = `<div class="donut-wrap">
+        <div class="donut" style="background:${grad}"></div>
+        <div class="donut-center"><b>${total}</b><span>vote${total === 1 ? "" : "s"}</span></div>
+      </div>
+      <div class="legend">${rows.map(r =>
+        `<div class="${r.right ? "is-correct" : ""}"><i style="background:${r.c}"></i>${P.esc(r.o.label)}${r.val ? " — " + r.val : ""}${r.right ? " ✓" : ""}</div>`
+      ).join("")}</div>`;
+  } else {
+    body = rows.map(r => `
+      <div class="res-row ${r.right ? "is-correct" : ""}">
+        <div class="res-label">${P.esc(r.o.label)}${r.right ? " ✓" : ""}</div>
+        <div class="res-track"><div class="res-fill" style="width:${r.pct}%;background:${r.c}"></div></div>
+        <div class="res-val">${r.val}</div>
+      </div>`).join("") +
+      `<div class="res-total">${total} vote${total === 1 ? "" : "s"}</div>`;
+  }
+  app.innerHTML = title + body;
+}
+</script>
+</body>
+</html>
