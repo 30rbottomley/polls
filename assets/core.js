@@ -2,8 +2,11 @@
 (function () {
   const C = window.POLLS_CONFIG || {};
   const SB = (C.supabaseUrl || "").replace(/\/$/, "");
-  const KEY = C.supabaseAnonKey || "";
+  const KEY = (C.supabaseAnonKey || "").trim();
   const useSB = C.backend === "supabase" && !!SB && !!KEY;
+
+  // Last save/vote error, readable by the pages (shown in popups since consoles may be blocked)
+  let lastError = "";
 
   const PRESETS = {
     "Spartan Green": {
@@ -73,10 +76,12 @@
     document.querySelectorAll("[data-school]").forEach(el => el.textContent = t.schoolName);
   }
 
-  // Supabase REST headers
+  // Newer Supabase keys (sb_publishable_...) are not JWTs and must NOT go in the
+  // Authorization header. Only legacy anon keys (starting with "eyJ") do.
+  const isJwt = KEY.startsWith("eyJ");
   const sbHeaders = (extra = {}) => ({
     apikey: KEY,
-    Authorization: "Bearer " + KEY,
+    ...(isJwt ? { Authorization: "Bearer " + KEY } : {}),
     "Content-Type": "application/json",
     ...extra
   });
@@ -97,36 +102,39 @@
   }
 
   // ----- Supabase helpers -----
-  // Live updates via Realtime websocket, with a light poll as a safety net.
+  // Live updates via Realtime websocket, with a polling safety net.
   let rtSocket = null;
   const rtListeners = new Set();
   function startRealtime() {
-    if (rtSocket || !useSB) return;
-    const wsUrl = SB.replace(/^http/, "ws") + "/realtime/v1/websocket?apikey=" + KEY + "&vsn=1.0.0";
-    rtSocket = new WebSocket(wsUrl);
-    let ref = 0;
-    rtSocket.onopen = () => {
-      ["app_state", "votes"].forEach(t => rtSocket.send(JSON.stringify({
-        topic: "realtime:public:" + t, event: "phx_join",
-        payload: { config: { postgres_changes: [{ event: "*", schema: "public", table: t }] } },
-        ref: String(++ref)
-      })));
-    };
-    rtSocket.onmessage = e => {
-      try {
-        const m = JSON.parse(e.data);
-        if (m.event === "postgres_changes" || m.event === "INSERT" || m.event === "UPDATE") {
-          rtListeners.forEach(fn => fn());
-        }
-      } catch {}
-    };
-    rtSocket.onclose = () => { rtSocket = null; setTimeout(startRealtime, 3000); };
+    if (rtSocket || !useSB || !("WebSocket" in window)) return;
+    try {
+      const wsUrl = SB.replace(/^http/, "ws") + "/realtime/v1/websocket?apikey=" + KEY + "&vsn=1.0.0";
+      rtSocket = new WebSocket(wsUrl);
+      let ref = 0;
+      rtSocket.onopen = () => {
+        ["app_state", "votes"].forEach(t => rtSocket.send(JSON.stringify({
+          topic: "realtime:public:" + t, event: "phx_join",
+          payload: { config: { postgres_changes: [{ event: "*", schema: "public", table: t }] } },
+          ref: String(++ref)
+        })));
+      };
+      rtSocket.onmessage = e => {
+        try {
+          const m = JSON.parse(e.data);
+          if (m.event === "postgres_changes" || m.event === "INSERT" || m.event === "UPDATE") {
+            rtListeners.forEach(fn => fn());
+          }
+        } catch {}
+      };
+      rtSocket.onclose = () => { rtSocket = null; setTimeout(startRealtime, 3000); };
+    } catch { rtSocket = null; }
   }
 
   async function sbGetState() {
     const r = await fetch(`${SB}/rest/v1/app_state?id=eq.1&select=data`, {
       headers: sbHeaders(), cache: "no-store"
     });
+    if (!r.ok) throw new Error("Status " + r.status);
     const rows = await r.json();
     return rows[0] ? rows[0].data : null;
   }
@@ -135,6 +143,7 @@
     const r = await fetch(`${SB}/rest/v1/votes?poll_id=eq.${encodeURIComponent(pid)}&select=voter_id,option_id`, {
       headers: sbHeaders(), cache: "no-store"
     });
+    if (!r.ok) throw new Error("Status " + r.status);
     const rows = await r.json();
     const map = {};
     rows.forEach(x => map[x.voter_id] = x.option_id);
@@ -154,7 +163,7 @@
             : await sbGetVotes(path.split("/")[1]);
           const txt = JSON.stringify(val);
           if (txt !== last) { last = txt; cb(val); }
-        } catch (e) { /* offline: retry on next tick */ }
+        } catch (e) { /* offline or error: retry on next tick */ }
       };
       const listener = () => load();
       rtListeners.add(listener);
@@ -169,18 +178,29 @@
     return () => { const i = subs.indexOf(s); if (i >= 0) subs.splice(i, 1); };
   }
 
+  // Saves the shared state. Returns true/false; on failure, see getLastError().
   async function set(path, value) {
     if (useSB) {
       try {
-        const r = await fetch(`${SB}/rest/v1/app_state?id=eq.1`, {
-          method: "PATCH",
-          headers: sbHeaders({ Prefer: "return=minimal" }),
-          body: JSON.stringify({ data: value, updated_at: new Date().toISOString() })
+        // Upsert: creates the row if missing, updates it if it exists
+        const r = await fetch(`${SB}/rest/v1/app_state?on_conflict=id`, {
+          method: "POST",
+          headers: sbHeaders({ Prefer: "resolution=merge-duplicates,return=minimal" }),
+          body: JSON.stringify({ id: 1, data: value, updated_at: new Date().toISOString() })
         });
-        return r.ok;
-      } catch { return false; }
+        if (!r.ok) {
+          lastError = `Status ${r.status}: ${await r.text()}`;
+          return false;
+        }
+        lastError = "";
+        return true;
+      } catch (e) {
+        lastError = "Network error: " + (e && e.message ? e.message : e);
+        return false;
+      }
     }
     lsSet(path, value);
+    lastError = "";
     return true;
   }
 
@@ -193,11 +213,15 @@
           headers: sbHeaders({ Prefer: "return=minimal" }),
           body: JSON.stringify({ poll_id: pid, voter_id: voter, option_id: optId })
         });
-        if (r.ok) return "ok";
+        if (r.ok) { lastError = ""; return "ok"; }
         // 409 = primary key conflict: this device already voted on this poll
         if (r.status === 409) return "dupe";
+        lastError = `Status ${r.status}: ${await r.text()}`;
         return "error";
-      } catch { return "error"; }
+      } catch (e) {
+        lastError = "Network error: " + (e && e.message ? e.message : e);
+        return "error";
+      }
     }
     const map = lsGet("votes/" + pid) || {};
     if (map[voter]) return "dupe";
@@ -217,6 +241,7 @@
 
   window.Polls = {
     C, PRESETS, FONTS, DEFAULT_THEME, mergeState, applyTheme,
-    watch, set, castVote, tally, voterId, uid, esc
+    watch, set, castVote, tally, voterId, uid, esc,
+    getLastError: () => lastError
   };
 })();
