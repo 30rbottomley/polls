@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Host · Spartan Poll</title>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<div id="gate" class="gate">
+  <div class="card">
+    <div class="logo" style="margin:0 auto 14px">S</div>
+    <h2 style="color:var(--primary);margin:0 0 14px">Host login</h2>
+    <input id="pin" type="password" inputmode="numeric" placeholder="PIN">
+    <div class="row" style="justify-content:center"><button class="btn" id="pinBtn">Enter</button></div>
+    <p id="pinErr" class="err"></p>
+  </div>
+</div>
+
+<div id="main" class="wrap" hidden>
+  <div class="top">
+    <div class="logo">S</div>
+    <div>
+      <div class="school" data-school></div>
+      <div class="muted">Host control</div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <section class="panel">
+      <h2>1. Question</h2>
+      <input id="question" type="text" placeholder="What should we ask?">
+      <div class="row">
+        <label>Type&nbsp;
+          <select id="type">
+            <option value="poll">Poll (no right answer)</option>
+            <option value="trivia">Trivia (has a correct answer)</option>
+          </select>
+        </label>
+      </div>
+      <h2 style="margin-top:14px">Answer options (max 6)</h2>
+      <div id="optsWrap"></div>
+      <div class="row"><button class="btn ghost" id="addOpt" type="button">+ Add option</button></div>
+      <div class="row" id="correctRow" hidden>
+        <label>Correct answer&nbsp;<select id="correctSel"></select></label>
+      </div>
+      <div class="row"><button class="btn" id="launch">Launch new poll</button></div>
+      <p class="muted">Launching always starts fresh votes, so you can re-ask the same question.</p>
+    </section>
+
+    <section class="panel">
+      <h2>2. Live control</h2>
+      <p id="status"><b>No live poll.</b></p>
+      <div class="row">
+        <button class="btn" id="closeBtn">Close voting</button>
+        <button class="btn ghost" id="revealBtn">Reveal answer</button>
+      </div>
+      <div class="row">
+        <button class="btn ghost" id="showBtn">Show results on screen</button>
+        <button class="btn danger" id="clearBtn">Clear poll</button>
+      </div>
+      <h2 style="margin-top:14px">Live tally</h2>
+      <div id="tally"><p class="muted">No live poll.</p></div>
+    </section>
+  </div>
+
+  <section class="panel" id="themeForm">
+    <h2>3. Theme</h2>
+    <div class="grid2">
+      <div>
+        <label>School / show name<input id="schoolName" type="text"></label>
+        <div class="row">
+          <label>Preset&nbsp;<select id="preset"></select></label>
+          <button class="btn ghost" id="applyPreset" type="button">Load preset</button>
+        </div>
+        <label>Font<select id="font"></select></label>
+        <label>Chart style&nbsp;
+          <select id="chart"><option value="bar">Bars</option><option value="donut">Donut</option></select>
+        </label>
+        <div class="row">
+          <label><input type="checkbox" id="showCounts"> Show counts</label>
+          <label><input type="checkbox" id="showPercent"> Show percent</label>
+        </div>
+      </div>
+      <div>
+        <h2>Colors</h2>
+        <div class="swatches" id="colorInputs"></div>
+        <h2 style="margin-top:14px">Chart bar colors</h2>
+        <div class="swatches" id="barInputs"></div>
+      </div>
+    </div>
+    <div class="row">
+      <button class="btn" id="saveTheme">Save theme</button>
+      <span class="muted">Changes preview here instantly. Save pushes them to students and screens.</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>4. Links</h2>
+    <p>Students (phones):</p>
+    <div class="link-row"><input id="linkStudent" readonly><button class="btn" data-copy="linkStudent">Copy</button></div>
+    <p>Results for vMix (transparent background):</p>
+    <div class="link-row"><input id="linkVmix" readonly><button class="btn" data-copy="linkVmix">Copy</button></div>
+    <p>Results (normal page):</p>
+    <div class="link-row"><input id="linkResults" readonly><button class="btn" data-copy="linkResults">Copy</button></div>
+  </section>
+</div>
+
+<script src="../assets/config.js"></script>
+<script src="../assets/core.js"></script>
+<script>
+const P = window.Polls, $ = id => document.getElementById(id);
+const BAR_N = 6;
+const COLOR_KEYS = [
+  ["primary", "Headers / question"], ["accent", "Buttons & highlights"],
+  ["background", "Page background"], ["card", "Answer card"],
+  ["text", "Card text"], ["title", "Titles on dark"]
+];
+let S = null, watchedPid = null, stopVotes = null;
+
+// ---------- PIN gate ----------
+function tryPin() {
+  if ($("pin").value.trim() === String(P.C.hostPin)) {
+    sessionStorage.setItem("polls-host", "ok");
+    start();
+  } else {
+    $("pinErr").textContent = "Wrong PIN.";
+  }
+}
+$("pinBtn").onclick = tryPin;
+$("pin").addEventListener("keydown", e => { if (e.key === "Enter") tryPin(); });
+if (sessionStorage.getItem("polls-host") === "ok") start();
+
+// ---------- startup ----------
+function start() {
+  $("gate").hidden = true;
+  $("main").hidden = false;
+  buildInputs();
+  fillLinks();
+  wireButtons();
+  let stopState = null;
+  stopState = P.watch("state", s => {
+    if (S) { if (stopState) stopState(); return; }
+    S = P.mergeState(s);
+    P.applyTheme(S.theme);
+    fillTheme();
+    renderStatus();
+    watchVotes();
+  }, 1000);
+  addOpt("Yes");
+  addOpt("No");
+}
+
+function buildInputs() {
+  $("colorInputs").innerHTML = COLOR_KEYS.map(([k, l]) =>
+    `<label>${l}<br><input type="color" id="c-${k}"></label>`).join("");
+  $("barInputs").innerHTML = Array.from({ length: BAR_N }, (_, i) =>
+    `<label>Bar ${i + 1}<br><input type="color" id="b-${i}"></label>`).join("");
+  $("font").innerHTML = P.FONTS.map(f => `<option value="${P.esc(f.value)}">${P.esc(f.label)}</option>`).join("");
+  $("preset").innerHTML = Object.keys(P.PRESETS).map(n => `<option>${P.esc(n)}</option>`).join("");
+  $("themeForm").addEventListener("input", () => P.applyTheme(readTheme()));
+}
+
+function fillLinks() {
+  const base = new URL("../", location.href).href;   // .../polls/
+  $("linkStudent").value = base;
+  $("linkResults").value = base + "results/";
+  $("linkVmix").value = base + "results/?bg=transparent";
+  document.querySelectorAll("[data-copy]").forEach(b => b.onclick = () => {
+    navigator.clipboard.writeText($(b.dataset.copy).value);
+    b.textContent = "Copied!";
+    setTimeout(() => b.textContent = "Copy", 1200);
+  });
+}
+
+// ---------- theme ----------
+function fillTheme() {
+  const t = S.theme;
+  $("schoolName").value = t.schoolName;
+  $("font").value = t.font;
+  $("chart").value = t.chart;
+  $("showCounts").checked = t.showCounts;
+  $("showPercent").checked = t.showPercent;
+  setColors(t.colors);
+}
+function setColors(c) {
+  COLOR_KEYS.forEach(([k]) => $("c-" + k).value = c[k]);
+  for (let i = 0; i < BAR_N; i++) $("b-" + i).value = (c.bars && c.bars[i]) || "#888888";
+}
+function readTheme() {
+  const colors = {};
+  COLOR_KEYS.forEach(([k]) => colors[k] = $("c-" + k).value);
+  colors.bars = Array.from({ length: BAR_N }, (_, i) => $("b-" + i).value);
+  return {
+    name: $("preset").value,
+    schoolName: $("schoolName").value.trim() || "Morning Announcements",
+    font: $("font").value,
+    chart: $("chart").value,
+    showCounts: $("showCounts").checked,
+    showPercent: $("showPercent").checked,
+    colors
+  };
+}
+
+// ---------- poll form ----------
+function readOpts() {
+  return [...$("optsWrap").querySelectorAll("input")].map(i => i.value.trim()).filter(Boolean);
+}
+function addOpt(val = "") {
+  if ($("optsWrap").children.length >= 6) return alert("Six options max.");
+  const row = document.createElement("div");
+  row.className = "opt-row";
+  row.innerHTML = `<input type="text" placeholder="Option ${$("optsWrap").children.length + 1}" value="${P.esc(val)}">
+                   <button class="x" type="button" title="Remove">✕</button>`;
+  row.querySelector("input").addEventListener("input", refreshCorrect);
+  row.querySelector(".x").onclick = () => { row.remove(); refreshCorrect(); };
+  $("optsWrap").appendChild(row);
+  refreshCorrect();
+}
+function refreshCorrect() {
+  const labels = readOpts(), sel = $("correctSel");
+  const prev = Number(sel.value) || 0;
+  sel.innerHTML = labels.map((l, i) => `<option value="${i}">${P.esc(l)}</option>`).join("");
+  sel.value = String(Math.min(prev, Math.max(labels.length - 1, 0)));
+}
+
+async function launch() {
+  const question = $("question").value.trim();
+  const labels = readOpts();
+  if (!question) return alert("Type a question first.");
+  if (labels.length < 2) return alert("Add at least two options.");
+  const type = $("type").value;
+  S.poll = {
+    id: P.uid(),
+    question,
+    type,
+    options: labels.map((l, i) => ({ id: "o" + (i + 1), label: l })),
+    correct: type === "trivia" ? "o" + (Number($("correctSel").value || 0) + 1) : null,
+    status: "open",
+    reveal: false,
+    createdAt: Date.now()
+  };
+  await save();
+}
+
+// ---------- live control ----------
+async function save() {
+  const ok = await P.set("state", S);
+  if (!ok) alert("Couldn't save. Check your connection.");
+  renderStatus();
+  watchVotes();
+}
+
+function renderStatus() {
+  const p = S ? S.poll : null;
+  $("status").innerHTML = p
+    ? `Live: <b>${P.esc(p.question)}</b> — voting ${p.status}`
+    : "<b>No live poll.</b>";
+  $("closeBtn").textContent = (p && p.status === "open") ? "Close voting" : "Reopen voting";
+  $("closeBtn").disabled = !p;
+  $("revealBtn").textContent = (p && p.reveal) ? "Hide answer" : "Reveal answer";
+  $("revealBtn").disabled = !p || p.type !== "trivia";
+  $("showBtn").textContent = S && S.showResults ? "Hide results on screen" : "Show results on screen";
+  $("clearBtn").disabled = !p;
+}
+
+function watchVotes() {
+  const pid = S && S.poll ? S.poll.id : null;
+  if (pid === watchedPid) return;
+  watchedPid = pid;
+  if (stopVotes) stopVotes();
+  stopVotes = null;
+  if (!pid) { $("tally").innerHTML = `<p class="muted">No live poll.</p>`; return; }
+  stopVotes = P.watch("votes/" + pid, m => renderTally(m || {}), 1500);
+}
+
+function renderTally(map) {
+  const p = S.poll;
+  if (!p) return;
+  const counts = P.tally(map, p.options);
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  $("tally").innerHTML = `<p class="muted">${total} vote${total === 1 ? "" : "s"} so far</p>` +
+    p.options.map(o => {
+      const pct = total ? Math.round(counts[o.id] / total * 100) : 0;
+      return `<div class="tally-row">
+        <span>${P.esc(o.label)}${p.correct === o.id ? " ✓" : ""}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+        <b>${counts[o.id]} (${pct}%)</b></div>`;
+    }).join("");
+}
+
+function wireButtons() {
+  $("addOpt").onclick = () => addOpt("");
+  $("type").onchange = () => {
+    $("correctRow").hidden = $("type").value !== "trivia";
+    refreshCorrect();
+  };
+  $("launch").onclick = launch;
+  $("closeBtn").onclick = () => {
+    if (!S.poll) return;
+    S.poll.status = S.poll.status === "open" ? "closed" : "open";
+    save();
+  };
+  $("revealBtn").onclick = () => {
+    if (!S.poll) return;
+    S.poll.reveal = !S.poll.reveal;
+    save();
+  };
+  $("showBtn").onclick = () => { S.showResults = !S.showResults; save(); };
+  $("clearBtn").onclick = () => {
+    if (confirm("Clear the current poll from all screens?")) { S.poll = null; save(); }
+  };
+  $("applyPreset").onclick = () => {
+    setColors(P.PRESETS[$("preset").value]);
+    P.applyTheme(readTheme());
+  };
+  $("saveTheme").onclick = async () => {
+    S.theme = readTheme();
+    P.applyTheme(S.theme);
+    await save();
+    $("saveTheme").textContent = "Saved ✓";
+    setTimeout(() => $("saveTheme").textContent = "Save theme", 1500);
+  };
+}
+</script>
+</body>
+</html>
