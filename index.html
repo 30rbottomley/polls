@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spartan Poll</title>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<main class="wrap">
+  <div class="top">
+    <div class="logo">S</div>
+    <div class="school" data-school></div>
+  </div>
+  <div id="app"></div>
+</main>
+
+<script src="assets/config.js"></script>
+<script src="assets/core.js"></script>
+<script>
+const P = window.Polls, app = document.getElementById("app");
+let state = P.mergeState(null), votes = {}, watchedPid = null, stopVotes = null;
+
+P.watch("state", s => {
+  state = P.mergeState(s);
+  P.applyTheme(state.theme);
+  const pid = state.poll ? state.poll.id : null;
+  if (pid !== watchedPid) {
+    watchedPid = pid;
+    if (stopVotes) stopVotes();
+    stopVotes = null;
+    votes = {};
+    if (pid) stopVotes = P.watch("votes/" + pid, m => { votes = m || {}; render(); });
+  }
+  render();
+}, 1000);
+
+function myChoice(poll) {
+  return votes[P.voterId()] || localStorage.getItem("polls-mine-" + poll.id) || null;
+}
+
+function render() {
+  const poll = state.poll;
+  if (!poll) {
+    app.innerHTML = `<div class="card center"><h1 class="q">Waiting for the next question…</h1><p class="muted">Your advisor will post it soon.</p></div>`;
+    return;
+  }
+  const open = poll.status === "open";
+  const mine = myChoice(poll);
+  const counts = P.tally(votes, poll.options);
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const showTally = state.showResults && (mine || !open);
+
+  const opts = poll.options.map(o => {
+    let cls = "opt";
+    if (mine === o.id) cls += " picked";
+    if (poll.reveal && poll.correct === o.id) cls += " correct";
+    else if (poll.reveal && poll.type === "trivia" && mine === o.id) cls += " wrong";
+    const pct = total ? Math.round(counts[o.id] / total * 100) : 0;
+    const stat = showTally ? `<span class="opt-stat">${counts[o.id]} · ${pct}%</span>` : "";
+    const disabled = (open && !mine) ? "" : "disabled";
+    return `<button class="${cls}" data-id="${P.esc(o.id)}" ${disabled}><span>${P.esc(o.label)}</span>${stat}</button>`;
+  }).join("");
+
+  let status;
+  if (poll.type === "trivia" && poll.reveal && mine) status = mine === poll.correct ? "✅ Correct!" : "Not this time!";
+  else if (open) status = mine ? "Answer locked in. Thanks!" : "Tap your answer.";
+  else status = "Voting is closed.";
+
+  app.innerHTML = `<div class="card">
+    <div class="tag">${poll.type === "trivia" ? "Trivia" : "Poll"}</div>
+    <h1 class="q">${P.esc(poll.question)}</h1>
+    <div class="opts">${opts}</div>
+    <p class="muted status">${status}</p>
+  </div>`;
+}
+
+app.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-id]");
+  if (!b) return;
+  const poll = state.poll;
+  if (!poll || poll.status !== "open" || myChoice(poll)) return;
+  b.disabled = true;
+  const res = await P.castVote(poll.id, P.voterId(), b.dataset.id);
+  if (res === "error") {
+    alert("Couldn't send your answer. Check your connection and tap again.");
+    b.disabled = false;
+    return;
+  }
+  localStorage.setItem("polls-mine-" + poll.id, b.dataset.id);
+  render();
+});
+</script>
+</body>
+</html>
